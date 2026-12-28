@@ -6,7 +6,7 @@ import tempfile
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.filters import CommandStart
-from aiogram.types import FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 logging.basicConfig(level=logging.INFO)
 router = Router()
@@ -23,7 +23,6 @@ async def start_health_server() -> None:
     port = int(os.getenv("PORT", "10000"))
     app = web.Application()
     app.router.add_get("/", health_handler)
-    app.router.add_head("/", health_handler)
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", port)
