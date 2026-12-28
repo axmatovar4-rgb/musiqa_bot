@@ -1,11 +1,14 @@
 import asyncio
+import hashlib
 import json
 import logging
 import os
 import re
+import shutil
 import tempfile
 from pathlib import Path
 from typing import Optional
+from urllib.parse import quote
 
 import aiohttp
 from aiohttp import web
@@ -30,6 +33,8 @@ URL_RE = re.compile(r"https?://\S+")
 SUPPORTED_DOMAINS = ("instagram.com", "instagr.am", "t.me", "telegram.me", "telegram.dog")
 
 USERS_FILE = Path("/tmp/bot_users.json")
+TRACK_CACHE: dict[str, dict] = {}
+VIDEO_CACHE: dict[str, str] = {}
 
 
 def parse_admin_ids() -> set[int]:
@@ -45,6 +50,10 @@ def parse_admin_ids() -> set[int]:
 ADMIN_IDS = parse_admin_ids()
 REQUIRED_CHANNEL_RAW = os.getenv("REQUIRED_CHANNEL", "-1005690919505").strip()
 REQUIRED_CHANNEL_URL = os.getenv("REQUIRED_CHANNEL_URL", "https://t.me/+52y1_iiF6rU0YzAy").strip()
+
+CROSS_PROMO_TEXT = os.getenv("CROSS_PROMO_TEXT", "🚀 Robiya Hub — barcha loyihalar").strip()
+CROSS_PROMO_URL = os.getenv("CROSS_PROMO_URL", "https://t.me/+52y1_iiF6rU0YzAy").strip()
+BOT_USERNAME = os.getenv("BOT_USERNAME", "").strip().lstrip("@")
 
 AWAITING_BROADCAST: set[int] = set()
 
@@ -83,14 +92,12 @@ def save_user(user_id: int) -> None:
 
 # -------------------- Telegram Menu (/) buyruqlarini sozlash --------------------
 async def set_bot_commands(bot: Bot) -> None:
-    # Oddiy foydalanuvchilar uchun
     user_commands = [
         BotCommand(command="start", description="🔄 Botni ishga tushirish"),
         BotCommand(command="help", description="ℹ️ Yordam va qo‘llanma"),
     ]
     await bot.set_my_commands(user_commands, scope=BotCommandScopeDefault())
 
-    # Adminlar uchun (hamma buyruqlar ko‘rinadi)
     admin_commands = [
         BotCommand(command="start", description="🔄 Botni ishga tushirish"),
         BotCommand(command="stat", description="📊 Foydalanuvchilar soni"),
@@ -161,6 +168,28 @@ async def ensure_subscribed(message: Message, bot: Bot) -> bool:
 
 
 # -------------------- Yordamchi funksiyalar --------------------
+def short_key(value: str) -> str:
+    return hashlib.md5(value.encode("utf-8")).hexdigest()[:10]
+
+
+def get_share_keyboard(bot_username: str) -> Optional[InlineKeyboardMarkup]:
+    rows: list[list[InlineKeyboardButton]] = []
+    if bot_username:
+        share_text = quote("Zo‘r musiqa va video yuklovchi bot! Sinab ko‘ring:")
+        bot_url = quote(f"https://t.me/{bot_username}")
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="👥 Do‘stlarga ulashish",
+                    url=f"https://t.me/share/url?url={bot_url}&text={share_text}",
+                )
+            ]
+        )
+    if CROSS_PROMO_URL and CROSS_PROMO_TEXT:
+        rows.append([InlineKeyboardButton(text=CROSS_PROMO_TEXT, url=CROSS_PROMO_URL)])
+    return InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
+
+
 def extract_supported_url(text: str) -> Optional[str]:
     match = URL_RE.search(text or "")
     if not match:
@@ -197,6 +226,28 @@ async def search_itunes(query: str, limit: int = 5) -> list[dict]:
     return results
 
 
+async def fetch_lyrics(artist: str, title: str) -> Optional[str]:
+    url = "https://lrclib.net/api/search"
+    params = {"track_name": title, "artist_name": artist}
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(url, params=params, timeout=15) as resp:
+                if resp.status != 200:
+                    return None
+                items = await resp.json(content_type=None)
+    except Exception as e:
+        logging.warning("Lyrics qidiruv xatosi: %s", e)
+        return None
+
+    if not isinstance(items, list):
+        return None
+    for row in items:
+        plain = (row.get("plainLyrics") or "").strip()
+        if plain:
+            return plain
+    return None
+
+
 def _download_with_ytdlp(url: str, out_dir: str) -> Path:
     import yt_dlp
 
@@ -219,6 +270,39 @@ def _download_with_ytdlp(url: str, out_dir: str) -> Path:
         return path
 
 
+def _extract_audio_with_ffmpeg(video_url: str, out_dir: str) -> Path:
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        raise RuntimeError("ffmpeg topilmadi")
+
+    import yt_dlp
+
+    audio_path = Path(out_dir) / "audio.mp3"
+    ydl_opts = {
+        "outtmpl": os.path.join(out_dir, "audio.%(ext)s"),
+        "format": "bestaudio/best",
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "postprocessors": [
+            {
+                "key": "FFmpegExtractAudio",
+                "preferredcodec": "mp3",
+                "preferredquality": "192",
+            }
+        ],
+    }
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        ydl.extract_info(video_url, download=True)
+
+    if audio_path.exists():
+        return audio_path
+    candidates = list(Path(out_dir).glob("audio.*"))
+    if candidates:
+        return candidates[0]
+    raise FileNotFoundError("Audio fayl yaratilmadi")
+
+
 def cleanup_dir(path: str) -> None:
     try:
         for name in os.listdir(path):
@@ -238,10 +322,9 @@ async def cmd_stat(message: Message) -> None:
         return
     users = load_users()
     await message.answer(
-        f"📊 **Bot statistikasi:**\n\n"
-        f"👥 Jami foydalanuvchilar: **{len(users)}** ta\n"
-        f"📢 Majburiy kanal: `{REQUIRED_CHANNEL_RAW or 'Yo‘q'}`",
-        parse_mode="Markdown",
+        "📊 Bot statistikasi:\n\n"
+        f"👥 Jami foydalanuvchilar: {len(users)} ta\n"
+        f"📢 Majburiy kanal: {REQUIRED_CHANNEL_RAW or 'Yo‘q'}"
     )
 
 
@@ -249,17 +332,16 @@ async def cmd_stat(message: Message) -> None:
 async def cmd_sozlamalar(message: Message) -> None:
     if not message.from_user or message.from_user.id not in ADMIN_IDS:
         return
-    admins_text = ", ".join(f"`{a}`" for a in sorted(ADMIN_IDS))
+    admins_text = ", ".join(str(a) for a in sorted(ADMIN_IDS))
     sub_status = "✅ Yoqilgan" if REQUIRED_CHANNEL else "❌ O‘chirilgan"
     await message.answer(
-        "⚙️ **Bot sozlamalari:**\n\n"
-        f"👤 **Adminlar:** {admins_text}\n"
-        f"📢 **Majburiy obuna:** {sub_status}\n"
-        f"🆔 **Kanal ID:** `{REQUIRED_CHANNEL_RAW or 'Kiritilmagan'}`\n"
-        f"🔗 **Kanal linki:** {REQUIRED_CHANNEL_URL or 'Kiritilmagan'}\n"
-        f"👥 **Bazadagi foydalanuvchilar:** {len(load_users())} ta\n\n"
-        "💡 *Sozlamalarni o‘zgartirish uchun Render → Environment bo‘limidan yangilang.*",
-        parse_mode="Markdown",
+        "⚙️ Bot sozlamalari:\n\n"
+        f"👤 Adminlar: {admins_text}\n"
+        f"📢 Majburiy obuna: {sub_status}\n"
+        f"🆔 Kanal ID: {REQUIRED_CHANNEL_RAW or 'Kiritilmagan'}\n"
+        f"🔗 Kanal linki: {REQUIRED_CHANNEL_URL or 'Kiritilmagan'}\n"
+        f"👥 Bazadagi foydalanuvchilar: {len(load_users())} ta\n\n"
+        "💡 Sozlamalarni o‘zgartirish uchun Render → Environment bo‘limidan yangilang."
     )
 
 
@@ -339,21 +421,28 @@ async def cmd_start(message: Message, bot: Bot) -> None:
     save_user(message.from_user.id)
     if not await ensure_subscribed(message, bot):
         return
+    me = await bot.get_me()
+    kb = get_share_keyboard(BOT_USERNAME or (me.username or ""))
     await message.answer(
         "🎶 Salom! **Musiqa ProMax** botiga xush kelibsiz!\n\n"
         "🔍 1) Qo‘shiq nomi yoki ijrochini yozing\n"
         "🎬 2) Instagram yoki Telegram video linkini tashlang",
+        reply_markup=kb,
         parse_mode="Markdown",
     )
 
 
 @router.message(Command("help"))
-async def cmd_help(message: Message) -> None:
+async def cmd_help(message: Message, bot: Bot) -> None:
+    me = await bot.get_me()
+    kb = get_share_keyboard(BOT_USERNAME or (me.username or ""))
     await message.answer(
         "ℹ️ **Botdan foydalanish bo‘yicha qo‘llanma:**\n\n"
-        "🎵 Qo‘shiq topish uchun — qo‘shiq nomi yoki ijrochini oddiy matn qilib yozing.\n"
-        "🎬 Video yuklash uchun — Instagram yoki Telegram havolasini (link) yuboring.\n"
+        "🎵 Qo‘shiq topish uchun — qo‘shiq nomi yoki ijrochini yozing.\n"
+        "🎬 Video yuklash uchun — Instagram yoki Telegram linkini yuboring.\n"
+        "🎵 Yuklangan video tagidan **Audiosini ajratish** tugmasini bosib MP3 olishingiz mumkin.\n"
         "⚠️ Video hajmi 50 MB dan oshmasligi kerak.",
+        reply_markup=kb,
         parse_mode="Markdown",
     )
 
@@ -370,6 +459,67 @@ async def cb_check_sub(callback: CallbackQuery, bot: Bot) -> None:
         )
     else:
         await callback.answer("❌ Hali kanalga a’zo bo‘lmagansiz!", show_alert=True)
+
+
+@router.callback_query(F.data.startswith("lyrics:"))
+async def cb_lyrics(callback: CallbackQuery) -> None:
+    key = callback.data.split(":", 1)[1]
+    track = TRACK_CACHE.get(key)
+    if not track:
+        await callback.answer("Matn keshdan o‘chgan, qayta qidiring.", show_alert=True)
+        return
+
+    await callback.answer("📝 Matn qidirilmoqda...")
+    lyrics = await fetch_lyrics(track["artist"], track["title"])
+    if not lyrics:
+        search_url = quote(f"{track['artist']} {track['title']} lyrics")
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="🌐 Google’da qidirish",
+                        url=f"https://www.google.com/search?q={search_url}",
+                    )
+                ]
+            ]
+        )
+        await callback.message.answer(
+            f"😔 {track['artist']} — {track['title']} matni bazada topilmadi.",
+            reply_markup=kb,
+        )
+        return
+
+    text = f"📝 {track['artist']} — {track['title']}\n\n{lyrics}"
+    if len(text) > 3900:
+        text = text[:3900] + "\n\n...(davomi qisqartirildi)"
+    await callback.message.answer(text)
+
+
+@router.callback_query(F.data.startswith("extract_audio:"))
+async def cb_extract_audio(callback: CallbackQuery) -> None:
+    key = callback.data.split(":", 1)[1]
+    video_url = VIDEO_CACHE.get(key)
+    if not video_url:
+        await callback.answer("Link eskirgan, videoni qayta yuboring.", show_alert=True)
+        return
+
+    await callback.answer("🎵 Audio ajratilmoqda...")
+    status = await callback.message.answer("🎵 Videodan audio ajratilmoqda... ⏳")
+    tmp_dir = tempfile.mkdtemp(prefix="aud_", dir="/tmp")
+    try:
+        audio_path = await asyncio.to_thread(_extract_audio_with_ffmpeg, video_url, tmp_dir)
+        await callback.message.answer_audio(
+            audio=FSInputFile(audio_path),
+            caption="🎵 Videodan ajratilgan audio",
+        )
+        await status.delete()
+    except Exception as e:
+        logging.warning("Audio ajratish xatosi: %s", e)
+        await status.edit_text(
+            "⚠️ Audio ajratib bo‘lmadi (serverda ffmpeg o‘rnatilmagan bo‘lishi mumkin)."
+        )
+    finally:
+        cleanup_dir(tmp_dir)
 
 
 @router.message(F.text.regexp(r"https?://"))
@@ -392,9 +542,23 @@ async def handle_link(message: Message, bot: Bot) -> None:
             await status.edit_text("⚠️ Video hajmi bot limiti (50 MB) dan katta ekan.")
             return
 
+        vkey = short_key(url)
+        VIDEO_CACHE[vkey] = url
+
+        rows = [
+            [InlineKeyboardButton(text="🎵 Audiosini ajratish", callback_data=f"extract_audio:{vkey}")]
+        ]
+        if CROSS_PROMO_URL and CROSS_PROMO_TEXT:
+            rows.append([InlineKeyboardButton(text=CROSS_PROMO_TEXT, url=CROSS_PROMO_URL)])
+
+        caption = "✅ Tayyor! 🎬"
+        if CROSS_PROMO_TEXT and CROSS_PROMO_URL:
+            caption += f"\n{CROSS_PROMO_TEXT}: {CROSS_PROMO_URL}"
+
         await message.answer_video(
             video=FSInputFile(video_path),
-            caption="✅ Tayyor! 🎬",
+            caption=caption,
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
         )
         await status.delete()
     except Exception as e:
@@ -428,15 +592,19 @@ async def handle_text_search(message: Message, bot: Bot) -> None:
     lines = [f"🎶 «{query}» bo‘yicha natijalar:\n"]
     buttons = []
     for i, t in enumerate(tracks, start=1):
-        lines.append(f"{i}. **{t['artist']}** — {t['title']}")
+        lines.append(f"{i}. {t['artist']} — {t['title']}")
+        key = short_key(f"{t['artist']}|{t['title']}|{i}")
+        TRACK_CACHE[key] = t
+
+        row: list[InlineKeyboardButton] = []
         link = t.get("preview") or t.get("url")
         if link:
-            buttons.append(
-                [InlineKeyboardButton(text=f"▶️ {i}. {t['title'][:28]}", url=link)]
-            )
+            row.append(InlineKeyboardButton(text=f"▶️ {i}. {t['title'][:20]}", url=link))
+        row.append(InlineKeyboardButton(text="📝 Matni", callback_data=f"lyrics:{key}"))
+        buttons.append(row)
 
-    kb = InlineKeyboardMarkup(inline_keyboard=buttons) if buttons else None
-    await status.edit_text("\n".join(lines), reply_markup=kb, parse_mode="Markdown")
+    kb = InlineKeyboardMarkup(inline_keyboard=buttons)
+    await status.edit_text("\n".join(lines), reply_markup=kb)
 
 
 async def main() -> None:
