@@ -13,6 +13,9 @@ from aiogram import Bot, Dispatcher, F, Router
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (
+    BotCommand,
+    BotCommandScopeChat,
+    BotCommandScopeDefault,
     CallbackQuery,
     FSInputFile,
     InlineKeyboardButton,
@@ -76,6 +79,34 @@ def save_user(user_id: int) -> None:
             USERS_FILE.write_text(json.dumps(sorted(users)), encoding="utf-8")
         except Exception as e:
             logging.warning("Users saqlashda xato: %s", e)
+
+
+# -------------------- Telegram Menu (/) buyruqlarini sozlash --------------------
+async def set_bot_commands(bot: Bot) -> None:
+    # Oddiy foydalanuvchilar uchun
+    user_commands = [
+        BotCommand(command="start", description="🔄 Botni ishga tushirish"),
+        BotCommand(command="help", description="ℹ️ Yordam va qo‘llanma"),
+    ]
+    await bot.set_my_commands(user_commands, scope=BotCommandScopeDefault())
+
+    # Adminlar uchun (hamma buyruqlar ko‘rinadi)
+    admin_commands = [
+        BotCommand(command="start", description="🔄 Botni ishga tushirish"),
+        BotCommand(command="stat", description="📊 Foydalanuvchilar soni"),
+        BotCommand(command="reklama", description="📣 Reklama yuborish"),
+        BotCommand(command="bekor", description="❌ Reklamani bekor qilish"),
+        BotCommand(command="sozlamalar", description="⚙️ Bot sozlamalari"),
+        BotCommand(command="baza", description="💾 Bazani yuklab olish"),
+    ]
+    for admin_id in ADMIN_IDS:
+        try:
+            await bot.set_my_commands(
+                admin_commands,
+                scope=BotCommandScopeChat(chat_id=admin_id),
+            )
+        except Exception as e:
+            logging.warning("Admin %s uchun buyruqlar o‘rnatishda xato: %s", admin_id, e)
 
 
 # -------------------- Render Health Server --------------------
@@ -200,13 +231,50 @@ def cleanup_dir(path: str) -> None:
         pass
 
 
-# -------------------- Admin: /reklama, /bekor, /stat --------------------
+# -------------------- Admin buyruqlari --------------------
 @router.message(Command("stat"))
 async def cmd_stat(message: Message) -> None:
     if not message.from_user or message.from_user.id not in ADMIN_IDS:
         return
     users = load_users()
-    await message.answer(f"📊 Jami foydalanuvchilar: **{len(users)}** ta", parse_mode="Markdown")
+    await message.answer(
+        f"📊 **Bot statistikasi:**\n\n"
+        f"👥 Jami foydalanuvchilar: **{len(users)}** ta\n"
+        f"📢 Majburiy kanal: `{REQUIRED_CHANNEL_RAW or 'Yo‘q'}`",
+        parse_mode="Markdown",
+    )
+
+
+@router.message(Command("sozlamalar"))
+async def cmd_sozlamalar(message: Message) -> None:
+    if not message.from_user or message.from_user.id not in ADMIN_IDS:
+        return
+    admins_text = ", ".join(f"`{a}`" for a in sorted(ADMIN_IDS))
+    sub_status = "✅ Yoqilgan" if REQUIRED_CHANNEL else "❌ O‘chirilgan"
+    await message.answer(
+        "⚙️ **Bot sozlamalari:**\n\n"
+        f"👤 **Adminlar:** {admins_text}\n"
+        f"📢 **Majburiy obuna:** {sub_status}\n"
+        f"🆔 **Kanal ID:** `{REQUIRED_CHANNEL_RAW or 'Kiritilmagan'}`\n"
+        f"🔗 **Kanal linki:** {REQUIRED_CHANNEL_URL or 'Kiritilmagan'}\n"
+        f"👥 **Bazadagi foydalanuvchilar:** {len(load_users())} ta\n\n"
+        "💡 *Sozlamalarni o‘zgartirish uchun Render → Environment bo‘limidan yangilang.*",
+        parse_mode="Markdown",
+    )
+
+
+@router.message(Command("baza"))
+async def cmd_baza(message: Message) -> None:
+    if not message.from_user or message.from_user.id not in ADMIN_IDS:
+        return
+    users = load_users()
+    if not USERS_FILE.exists() or not users:
+        await message.answer("📭 Baza hozircha bo‘sh.")
+        return
+    await message.answer_document(
+        document=FSInputFile(USERS_FILE),
+        caption=f"💾 Foydalanuvchilar bazasi ({len(users)} ta)",
+    )
 
 
 @router.message(Command("reklama"))
@@ -265,7 +333,7 @@ async def handle_broadcast_message(message: Message, bot: Bot) -> None:
     )
 
 
-# -------------------- Handlerlar --------------------
+# -------------------- Foydalanuvchi handlerlari --------------------
 @router.message(CommandStart())
 async def cmd_start(message: Message, bot: Bot) -> None:
     save_user(message.from_user.id)
@@ -275,6 +343,17 @@ async def cmd_start(message: Message, bot: Bot) -> None:
         "🎶 Salom! **Musiqa ProMax** botiga xush kelibsiz!\n\n"
         "🔍 1) Qo‘shiq nomi yoki ijrochini yozing\n"
         "🎬 2) Instagram yoki Telegram video linkini tashlang",
+        parse_mode="Markdown",
+    )
+
+
+@router.message(Command("help"))
+async def cmd_help(message: Message) -> None:
+    await message.answer(
+        "ℹ️ **Botdan foydalanish bo‘yicha qo‘llanma:**\n\n"
+        "🎵 Qo‘shiq topish uchun — qo‘shiq nomi yoki ijrochini oddiy matn qilib yozing.\n"
+        "🎬 Video yuklash uchun — Instagram yoki Telegram havolasini (link) yuboring.\n"
+        "⚠️ Video hajmi 50 MB dan oshmasligi kerak.",
         parse_mode="Markdown",
     )
 
@@ -367,6 +446,7 @@ async def main() -> None:
 
     await start_health_server()
     bot = Bot(token=token)
+    await set_bot_commands(bot)
     dp = Dispatcher()
     dp.include_router(router)
     await dp.start_polling(bot)
