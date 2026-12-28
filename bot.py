@@ -203,7 +203,7 @@ def cleanup_dir(path: str) -> None:
 # -------------------- Admin: /reklama, /bekor, /stat --------------------
 @router.message(Command("stat"))
 async def cmd_stat(message: Message) -> None:
-    if message.from_user.id not in ADMIN_IDS:
+    if not message.from_user or message.from_user.id not in ADMIN_IDS:
         return
     users = load_users()
     await message.answer(f"📊 Jami foydalanuvchilar: **{len(users)}** ta", parse_mode="Markdown")
@@ -211,12 +211,12 @@ async def cmd_stat(message: Message) -> None:
 
 @router.message(Command("reklama"))
 async def cmd_reklama(message: Message) -> None:
-    if message.from_user.id not in ADMIN_IDS:
+    if not message.from_user or message.from_user.id not in ADMIN_IDS:
         return
     AWAITING_BROADCAST.add(message.from_user.id)
     await message.answer(
         "📣 Reklama rejimiga kirdingiz!\n"
-        "Endi barcha foydalanuvchilarga yuboriladigan **matn, rasm yoki video**ni yuboring.\n"
+        "Endi barcha foydalanuvchilarga yuboriladigan **matn, rasm, video yoki post**ni yuboring.\n"
         "Bekor qilish uchun `/bekor` yozing.",
         parse_mode="Markdown",
     )
@@ -224,10 +224,45 @@ async def cmd_reklama(message: Message) -> None:
 
 @router.message(Command("bekor"))
 async def cmd_bekor(message: Message) -> None:
-    if message.from_user.id not in ADMIN_IDS:
+    if not message.from_user or message.from_user.id not in ADMIN_IDS:
         return
     AWAITING_BROADCAST.discard(message.from_user.id)
     await message.answer("❌ Reklama yuborish bekor qilindi.")
+
+
+# -------------------- Reklama (har qanday media/matn) --------------------
+@router.message(
+    lambda m: bool(
+        m.from_user
+        and m.from_user.id in ADMIN_IDS
+        and m.from_user.id in AWAITING_BROADCAST
+        and not (m.text or "").strip().startswith("/")
+    )
+)
+async def handle_broadcast_message(message: Message, bot: Bot) -> None:
+    user_id = message.from_user.id
+    AWAITING_BROADCAST.discard(user_id)
+
+    users = load_users()
+    sent = 0
+    failed = 0
+    progress = await message.answer(f"📣 Reklama {len(users)} ta foydalanuvchiga yuborilmoqda...")
+
+    for uid in users:
+        try:
+            await bot.copy_message(
+                chat_id=uid,
+                from_chat_id=message.chat.id,
+                message_id=message.message_id,
+            )
+            sent += 1
+            await asyncio.sleep(0.05)
+        except Exception:
+            failed += 1
+
+    await progress.edit_text(
+        f"✅ Reklama yakunlandi!\n📤 Yuborildi: {sent}\n⚠️ Xato/blok: {failed}"
+    )
 
 
 # -------------------- Handlerlar --------------------
@@ -261,8 +296,6 @@ async def cb_check_sub(callback: CallbackQuery, bot: Bot) -> None:
 @router.message(F.text.regexp(r"https?://"))
 async def handle_link(message: Message, bot: Bot) -> None:
     save_user(message.from_user.id)
-    if message.from_user.id in AWAITING_BROADCAST:
-        return
     if not await ensure_subscribed(message, bot):
         return
 
@@ -298,28 +331,6 @@ async def handle_link(message: Message, bot: Bot) -> None:
 async def handle_text_search(message: Message, bot: Bot) -> None:
     user_id = message.from_user.id
     save_user(user_id)
-
-    if user_id in AWAITING_BROADCAST and user_id in ADMIN_IDS:
-        AWAITING_BROADCAST.discard(user_id)
-        users = load_users()
-        sent = 0
-        failed = 0
-        progress = await message.answer(f"📣 Reklama {len(users)} ta foydalanuvchiga yuborilmoqda...")
-        for uid in users:
-            try:
-                await bot.copy_message(
-                    chat_id=uid,
-                    from_chat_id=message.chat.id,
-                    message_id=message.message_id,
-                )
-                sent += 1
-                await asyncio.sleep(0.05)
-            except Exception:
-                failed += 1
-        await progress.edit_text(
-            f"✅ Reklama yakunlandi!\n📤 Yuborildi: {sent}\n⚠️ Xato/blok: {failed}"
-        )
-        return
 
     if not await ensure_subscribed(message, bot):
         return
